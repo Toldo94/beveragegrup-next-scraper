@@ -1,0 +1,20 @@
+image:
+  repository: ghcr.io/nerminh/beveragegrup-next-scraper
+  tag: latest
+  pullPolicy: IfNotPresent
+
+schedule: "0 9,13,17,22 * * *"  # 09:00, 13:00, 17:00, 22:00
+
+successfulJobsHistoryLimit: 3
+failedJobsHistoryLimit: 3
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi
+
+imagePullSecrets:
+  - name: ghcr-secret
