@@ -1,5 +1,5 @@
 image:
-  repository: ghcr.io/nerminh/beveragegrup-next-scraper
+  repository: ghcr.io/toldo94/beveragegrup-next-scraper
   tag: latest
   pullPolicy: IfNotPresent
 
