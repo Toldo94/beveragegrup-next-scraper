@@ -54,6 +54,6 @@ jobs:
 
       - name: Deploy scraper
         run: |
-          helm upgrade --install beveragegrup-scraper ./helm/beveragegroup-next-scraper \
+          helm upgrade --install beveragegrup-scraper ./helm/beveragegrup-next-scraper \
             --namespace beveragegrup \
             --set image.tag=${{ github.ref_name }}
