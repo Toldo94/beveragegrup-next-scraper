@@ -19,7 +19,8 @@ async def get_bg_articles() -> list:
 
 
 def get_availability_url(article_id: int) -> str:
-    return f"https://www.alko.fi/api/product-api/availability/{article_id}"
+    padded_id = str(article_id).zfill(6)
+    return f"https://www.alko.fi/api/product-api/availability/{padded_id}"
 
 
 async def get_availability(article_id: int) -> dict:
@@ -51,6 +52,7 @@ async def main() -> None:
 
     for article in bg_articles:
         print(f"Processing article {article['articleNr']}")
+
         current_stocks = []
         availability = await get_availability(article["articleNr"])
 
@@ -62,6 +64,8 @@ async def main() -> None:
                     "stock": store["count"],
                 }
             )
+
+        print(current_stocks)
 
         await save_article_stocks(article["articleNr"], current_stocks)
 
