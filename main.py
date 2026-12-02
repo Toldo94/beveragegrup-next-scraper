@@ -1,4 +1,5 @@
 import asyncio
+import logging
 
 import httpx
 
@@ -7,15 +8,43 @@ SAVE_URL = "https://api-beveragegroup.nerminh.net/finland-article-stock-batch"
 
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:148.0) Gecko/20100101 Firefox/148.0"
 TIMEOUT = httpx.Timeout(30.0)
+MAX_ATTEMPTS = 3
+logger = logging.getLogger(__name__)
+
+
+async def request_json(method: str, url: str, **kwargs):
+    """Retry transient GET failures; never retry POST (writes may have succeeded)."""
+    async with httpx.AsyncClient(headers={"User-Agent": USER_AGENT}, timeout=TIMEOUT) as client:
+        attempts = MAX_ATTEMPTS if method.upper() == "GET" else 1
+        for attempt in range(1, attempts + 1):
+            try:
+                response = await client.request(method, url, **kwargs)
+                response.raise_for_status()
+                return response.json()
+            except httpx.HTTPStatusError as exc:
+                code = exc.response.status_code
+                if code != 429 and code < 500:
+                    raise
+                if attempt == attempts:
+                    raise
+                logger.warning("Transient HTTP %s, retrying %s (attempt %s/%s)", code, url.split("/")[2], attempt, attempts)
+            except httpx.RequestError:
+                if attempt == attempts:
+                    raise
+                logger.warning("Transient request error, retrying %s (attempt %s/%s)", url.split("/")[2], attempt, attempts)
+            await asyncio.sleep(2 ** (attempt - 1))
+    raise AssertionError("unreachable")
 
 
 async def get_bg_articles() -> list:
-    async with httpx.AsyncClient(
-        headers={"User-Agent": USER_AGENT}, timeout=TIMEOUT
-    ) as client:
-        response = await client.get(ARTICLES_URL)
-        response.raise_for_status()
-        return response.json()["data"]
+    payload = await request_json("GET", ARTICLES_URL)
+    articles = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(articles, list) or not articles:
+        raise ValueError("Tracked article list is missing or empty")
+    for article in articles:
+        if not isinstance(article, dict) or not str(article.get("articleNr", "")).isdigit():
+            raise ValueError("Malformed tracked article record")
+    return articles
 
 
 def get_availability_url(article_id: int) -> str:
@@ -23,52 +52,60 @@ def get_availability_url(article_id: int) -> str:
     return f"https://www.alko.fi/api/product-api/availability/{padded_id}"
 
 
-async def get_availability(article_id: int) -> dict:
-    async with httpx.AsyncClient(
-        headers={"User-Agent": USER_AGENT}, timeout=TIMEOUT
-    ) as client:
-        response = await client.get(get_availability_url(article_id))
-        response.raise_for_status()
-        return response.json()
+async def get_availability(article_id: int) -> list:
+    payload = await request_json("GET", get_availability_url(article_id))
+    if not isinstance(payload, list) or not payload:
+        raise ValueError("Alko store availability is missing or empty; refusing incomplete snapshot")
+    seen = set()
+    for store in payload:
+        if not isinstance(store, dict) or store.get("id") is None or store.get("count") is None:
+            raise ValueError("Malformed store availability record")
+        key = str(store["id"])
+        if key in seen:
+            raise ValueError(f"Duplicate store in Alko response: {key}")
+        seen.add(key)
+        count = store["count"]
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            raise ValueError(f"Invalid stock count for store {key}")
+    return payload
 
 
 async def save_article_stocks(article_nr: int, collected_data: list) -> dict:
-    async with httpx.AsyncClient(
-        headers={"User-Agent": USER_AGENT}, timeout=TIMEOUT
-    ) as client:
-        response = await client.post(
-            SAVE_URL,
-            json={
-                "articleNr": article_nr,
-                "stocks": collected_data,
-            },
-        )
-        response.raise_for_status()
-        return response.json()
+    payload = await request_json("POST", SAVE_URL, json={"articleNr": article_nr, "stocks": collected_data})
+    if not isinstance(payload, dict) or payload.get("message") != "Successfully saved data":
+        raise ValueError("Unexpected Beveragegroup save acknowledgement")
+    # The backend currently returns HTTP 200 even if individual store writes fail.
+    # Counts are only checked if the backend starts returning them; HTTP 200 is not proof of completeness.
+    saved = payload.get("saved")
+    if saved is not None and (isinstance(saved, bool) or saved != len(collected_data)):
+        raise ValueError(f"Partial save reported: {saved}/{len(collected_data)}")
+    for key in ("storesNotFound", "saveFailures"):
+        failures = payload.get(key)
+        if failures:
+            raise ValueError(f"Backend reported {key}: {len(failures) if isinstance(failures, list) else failures}")
+    return payload
 
 
 async def main() -> None:
     bg_articles = await get_bg_articles()
-
+    succeeded = 0
+    failed: list[str] = []
     for article in bg_articles:
-        print(f"Processing article {article['articleNr']}")
-
-        current_stocks = []
-        availability = await get_availability(article["articleNr"])
-
-        for store in availability:
-            current_stocks.append(
-                {
-                    "articleNr": article["articleNr"],
-                    "storeNr": store["id"],
-                    "stock": store["count"],
-                }
-            )
-
-        print(current_stocks)
-
-        await save_article_stocks(article["articleNr"], current_stocks)
+        article_nr = str(article["articleNr"])
+        try:
+            availability = await get_availability(int(article_nr))
+            stocks = [{"articleNr": article_nr, "storeNr": row["id"], "stock": row["count"]} for row in availability]
+            await save_article_stocks(article_nr, stocks)
+            succeeded += 1
+            logger.info("Article %s: submitted %d unique store observations; backend full persistence unverified", article_nr, len(stocks))
+        except (httpx.HTTPError, ValueError, TypeError, KeyError) as exc:
+            failed.append(article_nr)
+            logger.error("Article %s failed: %s: %s", article_nr, type(exc).__name__, str(exc)[:180])
+    logger.info("Scrape finished: %d/%d articles submitted, %d failed", succeeded, len(bg_articles), len(failed))
+    if failed:
+        raise RuntimeError(f"Scrape incomplete: {len(failed)} failed article(s): {', '.join(failed[:20])}")
 
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     asyncio.run(main())
