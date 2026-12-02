@@ -53,18 +53,63 @@ class ScraperTests(unittest.IsolatedAsyncioTestCase):
                 await scraper.get_availability(507347)
 
     async def test_partial_save_ack_rejected(self):
-        with patch.object(scraper, "request_json", AsyncMock(return_value={"message": "Successfully saved data", "saved": 1})):
-            with self.assertRaisesRegex(ValueError, "Partial"):
-                await scraper.save_article_stocks(507347, [{"storeNr": 1}, {"storeNr": 2}])
+        with patch.object(scraper, "request_json", AsyncMock(return_value={
+            "message": "Partially saved data", "requested": 2, "saved": 1,
+            "storesNotFound": ["202"], "saveFailures": [],
+        })):
+            with self.assertRaisesRegex(ValueError, "not fully saved"):
+                await scraper.save_article_stocks(507347, [{"storeNr": 201}, {"storeNr": 202}])
 
-    async def test_backend_legacy_ack_supported(self):
+    async def test_legacy_ack_is_not_verified(self):
         with patch.object(scraper, "request_json", AsyncMock(return_value={"message": "Successfully saved data"})):
-            result = await scraper.save_article_stocks(507347, [{"storeNr": 1}])
-            self.assertEqual(result["message"], "Successfully saved data")
+            with self.assertRaisesRegex(ValueError, "Missing or incomplete"):
+                await scraper.save_article_stocks(507347, [{"storeNr": 201}])
+
+    async def test_complete_acknowledgement_accepted(self):
+        ack = {
+            "message": "Successfully saved data", "requested": 2, "saved": 2,
+            "storesNotFound": [], "saveFailures": [],
+        }
+        with patch.object(scraper, "request_json", AsyncMock(return_value=ack)):
+            result = await scraper.save_article_stocks(507347, [{"storeNr": 201}, {"storeNr": 202}])
+            self.assertEqual(result["saved"], 2)
+
+    async def test_incomplete_count_rejected_even_if_message_success(self):
+        ack = {
+            "message": "Successfully saved data", "requested": 2, "saved": 1,
+            "storesNotFound": [], "saveFailures": [],
+        }
+        with patch.object(scraper, "request_json", AsyncMock(return_value=ack)):
+            with self.assertRaisesRegex(ValueError, "Missing or incomplete"):
+                await scraper.save_article_stocks(507347, [{"storeNr": 201}, {"storeNr": 202}])
+
+    async def test_nonempty_failure_list_rejected_even_if_counts_match(self):
+        ack = {
+            "message": "Successfully saved data", "requested": 1, "saved": 1,
+            "storesNotFound": ["202"], "saveFailures": [],
+        }
+        with patch.object(scraper, "request_json", AsyncMock(return_value=ack)):
+            with self.assertRaisesRegex(ValueError, "Unverified or failed"):
+                await scraper.save_article_stocks(507347, [{"storeNr": 201}])
+
+    async def test_save_207_result_never_post_retried(self):
+        def handler(request):
+            handler.calls += 1
+            return httpx.Response(207, json={
+                "message": "Partially saved data", "requested": 2, "saved": 1,
+                "storesNotFound": ["202"], "saveFailures": [],
+            })
+        handler.calls = 0
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        with patch.object(scraper.httpx, "AsyncClient", return_value=client), patch.object(scraper.asyncio, "sleep", new_callable=AsyncMock) as sleep:
+            with self.assertRaisesRegex(ValueError, "not fully saved"):
+                await scraper.save_article_stocks(507347, [{"storeNr": 201}, {"storeNr": 202}])
+            self.assertEqual(handler.calls, 1)
+            sleep.assert_not_awaited()
 
     async def test_one_article_failure_does_not_skip_next(self):
         availability = AsyncMock(side_effect=[httpx.ConnectError("network"), [{"id": 22, "count": 4}]])
-        save = AsyncMock(return_value={"message": "Successfully saved data"})
+        save = AsyncMock(return_value={"message": "Successfully saved data", "requested": 1, "saved": 1, "storesNotFound": [], "saveFailures": []})
         with patch.object(scraper, "get_bg_articles", AsyncMock(return_value=[{"articleNr": "100001"}, {"articleNr": "507347"}])), patch.object(scraper, "get_availability", availability), patch.object(scraper, "save_article_stocks", save):
             with self.assertRaisesRegex(RuntimeError, "1 failed"):
                 await scraper.main()
@@ -72,7 +117,7 @@ class ScraperTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(save.await_args.args[0], "507347")
 
     async def test_all_articles_succeed(self):
-        with patch.object(scraper, "get_bg_articles", AsyncMock(return_value=[{"articleNr": "507347"}])), patch.object(scraper, "get_availability", AsyncMock(return_value=[{"id": "22", "count": 0}])), patch.object(scraper, "save_article_stocks", AsyncMock(return_value={"message": "Successfully saved data"})):
+        with patch.object(scraper, "get_bg_articles", AsyncMock(return_value=[{"articleNr": "507347"}])), patch.object(scraper, "get_availability", AsyncMock(return_value=[{"id": "22", "count": 0}])), patch.object(scraper, "save_article_stocks", AsyncMock(return_value={"message": "Successfully saved data", "requested": 1, "saved": 1, "storesNotFound": [], "saveFailures": []})):
             await scraper.main()
 
 
