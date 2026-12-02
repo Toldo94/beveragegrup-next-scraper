@@ -71,20 +71,31 @@ async def get_availability(article_id: int) -> list:
 
 
 async def save_article_stocks(article_nr: int, collected_data: list) -> dict:
+    # Never automatically retry this POST: some rows may already have committed.
     payload = await request_json("POST", SAVE_URL, json={"articleNr": article_nr, "stocks": collected_data})
     if not isinstance(payload, dict) or payload.get("message") != "Successfully saved data":
-        raise ValueError("Unexpected Beveragegroup save acknowledgement")
-    # The backend currently returns HTTP 200 even if individual store writes fail.
-    # Counts are only checked if the backend starts returning them; HTTP 200 is not proof of completeness.
+        raise ValueError(f"Beveragegroup stock batch was not fully saved for article {article_nr}")
+
+    requested = payload.get("requested")
     saved = payload.get("saved")
-    if saved is not None and (isinstance(saved, bool) or saved != len(collected_data)):
-        raise ValueError(f"Partial save reported: {saved}/{len(collected_data)}")
+    if (
+        isinstance(requested, bool)
+        or isinstance(saved, bool)
+        or not isinstance(requested, int)
+        or not isinstance(saved, int)
+        or requested != len(collected_data)
+        or saved != requested
+    ):
+        raise ValueError(
+            f"Missing or incomplete persistence acknowledgement for article {article_nr}: "
+            f"requested={requested!r}, saved={saved!r}, sent={len(collected_data)}"
+        )
+
     for key in ("storesNotFound", "saveFailures"):
         failures = payload.get(key)
-        if failures:
-            raise ValueError(f"Backend reported {key}: {len(failures) if isinstance(failures, list) else failures}")
+        if not isinstance(failures, list) or failures:
+            raise ValueError(f"Unverified or failed store persistence for article {article_nr}: {key}={failures!r}")
     return payload
-
 
 async def main() -> None:
     bg_articles = await get_bg_articles()
@@ -97,7 +108,7 @@ async def main() -> None:
             stocks = [{"articleNr": article_nr, "storeNr": row["id"], "stock": row["count"]} for row in availability]
             await save_article_stocks(article_nr, stocks)
             succeeded += 1
-            logger.info("Article %s: submitted %d unique store observations; backend full persistence unverified", article_nr, len(stocks))
+            logger.info("Article %s: confirmed %d/%d store observations saved", article_nr, len(stocks), len(stocks))
         except (httpx.HTTPError, ValueError, TypeError, KeyError) as exc:
             failed.append(article_nr)
             logger.error("Article %s failed: %s: %s", article_nr, type(exc).__name__, str(exc)[:180])
