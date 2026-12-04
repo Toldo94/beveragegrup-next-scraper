@@ -12,6 +12,10 @@ MAX_ATTEMPTS = 3
 logger = logging.getLogger(__name__)
 
 
+class SkippedArticle(Exception):
+    """An unavailable Alko product is intentionally excluded from this snapshot."""
+
+
 async def request_json(method: str, url: str, **kwargs):
     """Retry transient GET failures; never retry POST (writes may have succeeded)."""
     async with httpx.AsyncClient(headers={"User-Agent": USER_AGENT}, timeout=TIMEOUT) as client:
@@ -53,9 +57,16 @@ def get_availability_url(article_id: int) -> str:
 
 
 async def get_availability(article_id: int) -> list:
-    payload = await request_json("GET", get_availability_url(article_id))
+    try:
+        payload = await request_json("GET", get_availability_url(article_id))
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code in (404, 410):
+            raise SkippedArticle(f"Alko availability endpoint returned HTTP {exc.response.status_code}") from exc
+        raise
+    if payload == []:
+        raise SkippedArticle("Alko availability returned zero stores")
     if not isinstance(payload, list) or not payload:
-        raise ValueError("Alko store availability is missing or empty; refusing incomplete snapshot")
+        raise ValueError("Alko store availability is missing or malformed; refusing incomplete snapshot")
     seen = set()
     for store in payload:
         if not isinstance(store, dict) or store.get("id") is None or store.get("count") is None:
@@ -101,6 +112,7 @@ async def main() -> None:
     bg_articles = await get_bg_articles()
     succeeded = 0
     failed: list[str] = []
+    skipped: list[str] = []
     for article in bg_articles:
         article_nr = str(article["articleNr"])
         try:
@@ -109,10 +121,14 @@ async def main() -> None:
             await save_article_stocks(article_nr, stocks)
             succeeded += 1
             logger.info("Article %s: confirmed %d/%d store observations saved", article_nr, len(stocks), len(stocks))
+        except SkippedArticle as exc:
+            skipped.append(article_nr)
+            logger.warning("Article %s skipped (no snapshot saved): %s", article_nr, exc)
         except (httpx.HTTPError, ValueError, TypeError, KeyError) as exc:
             failed.append(article_nr)
             logger.error("Article %s failed: %s: %s", article_nr, type(exc).__name__, str(exc)[:180])
-    logger.info("Scrape finished: %d/%d articles submitted, %d failed", succeeded, len(bg_articles), len(failed))
+    logger.info("Scrape finished: %d/%d articles submitted, %d skipped, %d failed; skipped articles: %s",
+                succeeded, len(bg_articles), len(skipped), len(failed), ", ".join(skipped) if skipped else "none")
     if failed:
         raise RuntimeError(f"Scrape incomplete: {len(failed)} failed article(s): {', '.join(failed[:20])}")
 

@@ -42,10 +42,62 @@ class ScraperTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(handler.calls, 1)
             sleep.assert_not_awaited()
 
-    async def test_empty_availability_rejected(self):
+    async def test_empty_availability_is_skipped(self):
         with patch.object(scraper, "request_json", AsyncMock(return_value=[])):
-            with self.assertRaisesRegex(ValueError, "empty"):
-                await scraper.get_availability(507347)
+            with self.assertRaisesRegex(scraper.SkippedArticle, "zero stores"):
+                await scraper.get_availability(442198)
+
+    async def test_404_is_skipped(self):
+        url = scraper.get_availability_url(455668)
+        response = httpx.Response(404, request=httpx.Request("GET", url))
+        error = httpx.HTTPStatusError("Not found", request=response.request, response=response)
+        with patch.object(scraper, "request_json", AsyncMock(side_effect=error)):
+            with self.assertRaisesRegex(scraper.SkippedArticle, "404"):
+                await scraper.get_availability(455668)
+
+    async def test_410_is_skipped(self):
+        url = scraper.get_availability_url(455668)
+        response = httpx.Response(410, request=httpx.Request("GET", url))
+        error = httpx.HTTPStatusError("Gone", request=response.request, response=response)
+        with patch.object(scraper, "request_json", AsyncMock(side_effect=error)):
+            with self.assertRaisesRegex(scraper.SkippedArticle, "410"):
+                await scraper.get_availability(455668)
+
+    async def test_500_still_fails(self):
+        url = scraper.get_availability_url(455668)
+        response = httpx.Response(500, request=httpx.Request("GET", url))
+        error = httpx.HTTPStatusError("Server error", request=response.request, response=response)
+        with patch.object(scraper, "request_json", AsyncMock(side_effect=error)):
+            with self.assertRaises(httpx.HTTPStatusError):
+                await scraper.get_availability(455668)
+
+    async def test_invalid_non_list_payload_still_fails(self):
+        with patch.object(scraper, "request_json", AsyncMock(return_value={"stores": []})):
+            with self.assertRaisesRegex(ValueError, "malformed"):
+                await scraper.get_availability(442198)
+
+    async def test_skip_both_unavailable_articles_and_save_next(self):
+        save = AsyncMock()
+        with patch.object(scraper, "get_bg_articles", AsyncMock(return_value=[
+            {"articleNr": "455668"}, {"articleNr": "442198"}, {"articleNr": "507347"},
+        ])), patch.object(scraper, "get_availability", AsyncMock(side_effect=[
+            scraper.SkippedArticle("Alko returned 404"),
+            scraper.SkippedArticle("zero stores"),
+            [{"id": "22", "count": 4}],
+        ])), patch.object(scraper, "save_article_stocks", save):
+            with self.assertLogs(scraper.logger, level="WARNING") as logs:
+                await scraper.main()
+        save.assert_awaited_once()
+        self.assertEqual(save.await_args.args[0], "507347")
+        self.assertTrue(any("455668 skipped" in line for line in logs.output))
+        self.assertTrue(any("442198 skipped" in line for line in logs.output))
+
+    async def test_empty_response_never_writes_snapshot(self):
+        save = AsyncMock()
+        with patch.object(scraper, "get_bg_articles", AsyncMock(return_value=[{"articleNr": "442198"}])), patch.object(scraper, "get_availability", AsyncMock(side_effect=scraper.SkippedArticle("zero stores"))), patch.object(scraper, "save_article_stocks", save):
+            with self.assertLogs(scraper.logger, level="WARNING"):
+                await scraper.main()
+        save.assert_not_awaited()
 
     async def test_duplicate_store_rejected(self):
         with patch.object(scraper, "request_json", AsyncMock(return_value=[{"id": 1, "count": 2}, {"id": 1, "count": 3}])):
